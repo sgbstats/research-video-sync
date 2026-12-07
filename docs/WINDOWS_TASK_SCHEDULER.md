@@ -96,7 +96,8 @@ schtasks /Create /TN "RG2019 daily video sync" /SC DAILY /ST 02:00 /RL LIMITED /
 * The pipeline writes its own log file: `FOLLOWUP_ROOT\99_LOGS_QC\logs\pipeline_YYYY-MM-DD.log`
   (UTF-8, appended), plus per-participant state in `99_LOGS_QC\state\` and `pipeline_status.csv`.
 * The end-of-run summary (newly completed / skipped / waiting / manual review / failed, with IDs) is
-  written to that log when processing starts. If no videos are eligible, the pre-run report is printed to standard output before the command exits; capture standard output if you need to retain those reports.
+  written to that log before processing starts. Runs with no eligible videos or declined approval
+  also retain the pre-run report in the log. Dry runs write only to standard output.
 * Optional: also capture anything printed before logging starts (e.g. a Python crash) by wrapping the
   command in `cmd /c` with redirection:
 

@@ -45,6 +45,25 @@ current directory. Originals are moved into `01_RAW`, synced videos are written 
 `02_SYNCED`, and status/logs are stored in `99_LOGS_QC`, under the target folder with
 the default configuration.
 
+After a failed or interrupted run, resume with:
+
+```powershell
+research-video-sync "D:\RG2019_CAMERAS\FOLLOWUP_2026" --restart
+```
+
+`--restart` reuses valid saved audio, offsets and completed videos, skips completed participants,
+and resets the retry counter for sync/encode failures, including those at the retry limit.
+With no previous state, it runs normally. An interrupted video encode restarts that video,
+not the whole participant. Approval, source/output integrity checks and locking still apply;
+participants requiring manual review remain blocked. Do not combine it with `--reprocess`
+(which archives outputs and recomputes) or `--setup`. Normal runs still resume automatically
+within the configured retry limit. Add `--dry-run` to preview a restart without writing anything.
+
+Progress is appended to `99_LOGS_QC\logs\pipeline_YYYY-MM-DD.log`, including run/restart startup,
+the pre-run report, output encoding/reuse, errors and the final summary. Real runs with no
+eligible work or declined approval are also logged; dry runs never write logs or state.
+The current participant statuses are in `99_LOGS_QC\pipeline_status.csv`.
+
 ## Configuring two, three, or more cameras
 
 All synchronization and merging runs through **`research-video-sync`** (or `python -m rg2019`),
@@ -365,6 +384,7 @@ These options apply to `research-video-sync`, `python -m rg2019`, and the compat
 | `--setup FOLLOWUP_ROOT` | Create the target config and folder layout. Generated camera settings use `pattern` alias lists. Prompts before replacing an existing target config. |
 | `--dry-run` | Preview readiness, source matching and planned processing. Does not move, encode, or write config/state/log files. |
 | `--participant ID` | Process only this participant; repeat the flag to select multiple IDs. Quote IDs containing special characters, such as `--participant "#2181"`. |
+| `--restart` | Resume valid checkpoints and reset sync/encode failure retry counters; skip completed participants and start normally without prior state. Cannot be combined with `--setup` or `--reprocess`. |
 | `--reprocess ID` | Archive previous outputs and recompute this participant from RAW. Repeat for multiple IDs. This is not a resume flag: normal reruns reuse checkpoints. |
 | `--manual-offset SECONDS` | Use a reviewed offset with exactly one `--participant` and exactly two present cameras. Positive values trim the first present camera; negative values trim the second. Changing an offset after outputs exist requires `--reprocess`. |
 | `--require-all` | Override the config to require a match for every configured camera; incomplete sets are not processed. With `--setup`, save `require_all: true`. |
@@ -505,7 +525,8 @@ The CSV is a regenerated report, not the resume source of truth; after a hard ki
 
 Owned FFmpeg processes are stopped on cancellation or pipeline termination. A verified dead
 local lock owner can be recovered immediately; live or unverifiable owners remain protected.
-Existing retry limits and manual-review rules still apply. Checkpoints protect process-interruption
+Normal runs retain retry limits; `--restart` resets sync/encode failure counters without discarding
+checkpoints. Manual-review rules still apply. Checkpoints protect process-interruption
 boundaries, not arbitrary disk corruption or power-loss durability.
 
 ### Slurm and spot/preemptible nodes
@@ -634,7 +655,7 @@ Assumption: a **constant** offset (no clock-drift correction).
 | `INVALID_ID` | folder name not a valid participant id | reported only; nothing recorded |
 | `RAW_CONFLICT` | RAW folder exists with different/incoming material, or RAW changed after validation | **manual intervention**; nothing touched |
 | `LOW_CONFIDENCE` | offset not trustworthy | in RAW, **no videos made, not retried automatically**; review, then `--reprocess` / `--manual-offset` |
-| `SYNC_FAILED` / `ENCODE_FAILED` | ffmpeg/ffprobe error, disk full ... | retried each run up to `max_attempts`, then needs `--reprocess` |
+| `SYNC_FAILED` / `ENCODE_FAILED` | ffmpeg/ffprobe error, disk full ... | retried each run up to `max_attempts`; after fixing the cause, use `--restart` to resume checkpoints or `--reprocess` to recompute |
 | `OUTPUT_CONFLICT` | a file exists in `02_SYNCED` that the state does not know | never overwritten; move/rename it, re-run |
 | `PROMOTE_FAILED` | the move INBOX -> RAW hit an OS error (e.g. locked file) | safe; resumes on the next run |
 | `INTERNAL_ERROR` | unexpected exception (see log) | other participants unaffected |

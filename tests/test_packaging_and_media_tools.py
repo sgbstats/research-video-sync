@@ -34,7 +34,7 @@ def test_python_module_entry_point_displays_version():
         capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0
-    assert result.stdout.strip() == "pipeline_rg2019 2.0.0"
+    assert result.stdout.strip() == "pipeline_rg2019 2.0.1"
 
 
 def test_built_wheel_includes_working_compatibility_module(tmp_path):
@@ -62,7 +62,7 @@ def test_built_wheel_includes_working_compatibility_module(tmp_path):
         [sys.executable, "-I", "-c", code],
         cwd=tmp_path, capture_output=True, text=True, check=True,
     )
-    assert result.stdout.strip() == "pipeline_rg2019 2.0.0"
+    assert result.stdout.strip() == "pipeline_rg2019 2.0.1"
     smoke = tmp_path / "installed_smoke.py"
     smoke.write_text((project / "tests" / "installed_smoke.py").read_text(encoding="utf-8"),
                      encoding="utf-8")

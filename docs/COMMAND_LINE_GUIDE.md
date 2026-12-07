@@ -108,7 +108,7 @@ The keys below are the complete set accepted by the current Python pipeline. Def
 | `stability_minutes` | `0` | Minimum source-file age and unchanged prior-observation interval; `0` disables those two checks only. |
 | `stability_recheck_seconds` | `5` | Pause, then check again for additions, removals or file changes; remains active when `stability_minutes` is `0`. Use `0` to disable this recheck. |
 | `stability_requires_prior_observation` | `true` | With positive `stability_minutes`, require a previous real-run observation of the unchanged files. Dry runs never save observations. |
-| `max_attempts` | `3` | Maximum automatic retries for sync/encode failures before manual reprocessing. |
+| `max_attempts` | `3` | Maximum automatic retries for sync/encode failures. After fixing the cause, use `--restart` to resume checkpoints and reset the counter. |
 | `max_parallel_pairs` | `2` | Maximum concurrent participant pairs; a positive integer. Use `1` for sequential processing. |
 | `lock_stale_hours` | `24` | Age-based recovery for legacy/malformed locks. Structured dead local owners recover immediately; live, foreign or unverifiable owners stay protected. |
 | `ffmpeg` | `ffmpeg` | Executable name on `PATH`, or full path to FFmpeg. |
@@ -199,7 +199,10 @@ Use `--workers 1` for sequential processing or `--workers N` to override `max_pa
 Dry runs stay sequential and never write checkpoints. Additional workers can increase CPU, memory,
 and disk contention; measure before increasing the limit.
 
-After a failure or killed process, rerun the same normal command. Valid completed audio extractions,
+After a failure or killed process, run `research-video-sync --config config.json --restart`.
+With no previous run, this starts normally. It resets sync/encode failure retry counters,
+even at the retry limit, without clearing checkpoints. Normal commands also resume automatically
+within that limit. Valid completed audio extractions,
 saved offsets, and published videos are reused; only unfinished stages repeat. An interrupted video
 encode restarts that video from the beginning, not at the last frame. Do not add `--reprocess` merely
 to restart: it deliberately archives outputs and starts synchronization again.
@@ -216,6 +219,7 @@ Replace `ID100392` with the participant ID you intend to process.
 |---|---|
 | Process only one participant | `research-video-sync --config config.json --participant ID100392` |
 | Preview one participant | `research-video-sync --config config.json --participant ID100392 --dry-run` |
+| Resume after a failed or interrupted run | `research-video-sync --config config.json --restart` |
 | Reprocess a participant from `01_RAW` | `research-video-sync --config config.json --participant ID100392 --reprocess ID100392` |
 | Show more diagnostic detail | `research-video-sync --config config.json --log-level DEBUG` |
 | Process up to two pairs at once | `research-video-sync --config config.json --workers 2` |
@@ -237,6 +241,7 @@ These are all command-line options supported by `research-video-sync`:
 | `--dry-run` | Off | Preview decisions without moving files, writing state or encoding. It does not satisfy prior-observation stability. |
 | `--yolo` | Off | For this invocation, set `stability_minutes=0` and skip approval. Transfer-file blocking, the configured recheck and locking remain. Combining with `--dry-run` stays read-only. |
 | `--participant ID` | All IDs | Restrict processing to this ID; repeat to select several. |
+| `--restart` | Off | Resume checkpoints and reset sync/encode failure retry counters, including at the retry limit. Skip completed participants; start normally without prior state. Retains approval, locking and manual-review safeguards. Cannot be combined with `--setup` or `--reprocess`. With `--dry-run`, writes nothing. |
 | `--reprocess ID` | No IDs | Recompute from RAW for this ID and archive existing outputs; repeat for several IDs. |
 | `--manual-offset SECONDS` | Automatic estimation | Use a reviewed offset with exactly one `--participant` (`+` trims mother, `-` trims child). Add `--reprocess ID` when changing a completed pair. |
 | `--log-level {INFO,DEBUG}` | `INFO` | Set logging detail. |
@@ -246,7 +251,11 @@ These are all command-line options supported by `research-video-sync`:
 
 ## 8. Check results and troubleshoot
 
-Look at `99_LOGS_QC\\pipeline_status.csv` for the participant statuses and messages. The dated log files are in `99_LOGS_QC\\logs`. The command exits with code `0` when no human action is needed, `2` when something needs review or failed, and `3` for a configuration, tool, or lock problem.
+Look at `99_LOGS_QC\\pipeline_status.csv` for the participant statuses and messages.
+Progress is appended to `99_LOGS_QC\logs\pipeline_YYYY-MM-DD.log`: startup/restart,
+the pre-run report, encoding/reuse, errors and final summary. Real runs with no eligible work
+or declined approval are also logged; dry runs write no log.
+The command exits with code `0` when no human action is needed, `2` when something needs review or failed, and `3` for a configuration, tool, or lock problem.
 An interrupted run returns `130` when it can handle the interruption; rerun the normal command to resume.
 
 Common problems:

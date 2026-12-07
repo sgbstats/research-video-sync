@@ -126,10 +126,11 @@ class Pipeline:
     def __init__(self, cfg: Config, dry_run: bool = False, only: list[str] | None = None,
                  reprocess: list[str] | None = None, manual_offset: float | None = None,
                  now_fn: Callable[[], datetime] | None = None,
-                 sleep_fn: Callable[[float], None] = time.sleep):
+                 sleep_fn: Callable[[float], None] = time.sleep, restart: bool = False):
         self.cfg, self.dry, self.only = cfg, dry_run, only
         self.reprocess = set(reprocess or [])
         self.manual_offset = manual_offset
+        self.restart = restart
         self.now = now_fn or (lambda: datetime.now().astimezone())
         self.sleep = sleep_fn
         self.store = StateStore(cfg)
@@ -744,10 +745,17 @@ class Pipeline:
             return Outcome(pid, st["status"], st.get("message", "") + "  [needs manual review; use --reprocess "
                            "after checking, or --manual-offset]")
         if (st.get("status") in (S.SYNC_FAILED, S.ENCODE_FAILED) and st.get("attempts", 0) >= cfg.max_attempts
-                and pid not in self.reprocess):
+                and pid not in self.reprocess and not self.restart):
             self._save(st)
             return Outcome(pid, st["status"], f"{st.get('message', '')}  [retry limit {cfg.max_attempts} reached; "
-                                              f"use --reprocess {pid}]")
+                                              "use --restart to resume checkpoints, or "
+                                              f"--reprocess {pid} to recompute]")
+        if self.restart and st.get("status") in (S.SYNC_FAILED, S.ENCODE_FAILED) and not self.dry:
+            log.info("%s: restarting failed work from saved checkpoints (previous attempts: %d)",
+                     pid, st.get("attempts", 0))
+            st["history"].append({"at": self._iso(), "event": "Restart requested; retry counter reset"})
+            st["attempts"] = 0
+            self._save(st)
 
         # 2. sources: record (RAW-only participants, e.g. placed manually) or verify
         if not st.get("sources"):
@@ -952,6 +960,7 @@ class Pipeline:
                                           f"{final.name} exists in 02_SYNCED but does not match the recorded "
                                           f"state; not overwriting. Move/rename it and re-run.")
                     part = final.with_name(final.name + ".partial")   # missing (or never made): (re)create
+                    log.info("%s: writing %s", pid, final.name)
                     if cfg.pattern is None:
                         media.side_by_side(cfg, out / files["mom"]["name"], out / files["child"]["name"], part)
                     else:
@@ -985,6 +994,7 @@ class Pipeline:
                        "use --reprocess to change output names.")
             return False
         if rec and checkpoints.matches_output(final, rec):
+            log.info("%s: reusing completed output %s", pid, final.name)
             return True                                   # already produced by an earlier (interrupted) run
         if final.exists():
             self._fail(st, S.OUTPUT_CONFLICT, f"{final.name} exists in 02_SYNCED but does not match the "

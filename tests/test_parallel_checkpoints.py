@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -158,6 +159,155 @@ def test_audio_checkpoint_reused_after_failed_second_extraction(cfg, make_partic
     assert Pipeline(cfg).run().newly_completed == [PID]
     assert calls == ["child.pcm.partial"]
     assert not checkpoints.workspace(cfg, PID).exists()
+
+
+@pytest.mark.parametrize("failure,named_cameras", [
+    ("audio", False), ("encode", False), ("encode", True),
+])
+def test_cli_restart_resumes_at_retry_limit_and_appends_progress(
+        cfg, make_participant, monkeypatch, failure, named_cameras):
+    cfg.max_attempts = 1
+    cfg.require_approval = False
+    if named_cameras:
+        cfg.pattern = {"mom": ["_mom"], "child": ["_child"]}
+    make_participant(PID)
+    completed = "ID100393"
+    make_participant(completed)
+    extract, encode = media.extract_audio, media.encode
+
+    def broken_extract(c, source, dest, rate):
+        if failure == "audio" and PID in str(source) and dest.name.startswith("child"):
+            raise media.MediaError("temporary audio failure")
+        return extract(c, source, dest, rate)
+
+    def broken_encode(c, source, dest, trim, info, **kwargs):
+        if failure == "encode" and PID in str(source) and "_child" in source.name:
+            dest.write_bytes(b"unfinished encode")
+            raise media.MediaError("temporary encoder failure")
+        return encode(c, source, dest, trim, info, **kwargs)
+
+    monkeypatch.setattr(media, "extract_audio", broken_extract)
+    monkeypatch.setattr(media, "encode", broken_encode)
+    result = Pipeline(cfg).run()
+    assert result.failed == [PID]
+    assert result.newly_completed == [completed]
+    saved = state(cfg)
+    assert saved["attempts"] == cfg.max_attempts
+    assert set(saved["outputs"]["files"]) == ({"mom"} if failure == "encode" else set())
+    assert Pipeline(cfg).run().failed == [PID]
+
+    config_path = cfg.followup_root / "config.json"
+    config_path.write_text(json.dumps({**asdict(cfg), "followup_root": str(cfg.followup_root)}),
+                           encoding="utf-8")
+    args = [str(cfg.followup_root), "--restart"]
+    before = {p: (p.stat().st_size, p.stat().st_mtime_ns)
+              for p in cfg.followup_root.rglob("*") if p.is_file()}
+    assert main(args + ["--dry-run"]) == 0
+    assert {p: (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in cfg.followup_root.rglob("*") if p.is_file()} == before
+    assert not cfg.log_file_dir.exists()
+
+    calls = []
+
+    def resumed_extract(c, source, dest, rate):
+        assert failure == "audio" and PID in str(source) and dest.name.startswith("child")
+        calls.append("child audio")
+        return extract(c, source, dest, rate)
+
+    def resumed_encode(c, source, dest, trim, info, **kwargs):
+        assert PID in str(source), "completed participants must be skipped"
+        assert failure == "audio" or "_child" in source.name, "completed mother output must be reused"
+        calls.append(source.name)
+        return encode(c, source, dest, trim, info, **kwargs)
+
+    monkeypatch.setattr(media, "extract_audio", resumed_extract)
+    monkeypatch.setattr(media, "encode", resumed_encode)
+    assert main(args) == 0
+    assert len(calls) == (3 if failure == "audio" else 1)
+    assert state(cfg)["status"] == S.SUCCESS
+    assert state(cfg)["attempts"] == 0
+    assert not list(cfg.synced_dir.rglob("_superseded_*"))
+    assert not list(cfg.synced_dir.rglob("*.partial"))
+    log_path, = cfg.log_file_dir.glob("pipeline_*.log")
+    progress = log_path.read_text(encoding="utf-8")
+    assert "restart=True" in progress
+    assert "PRE-RUN APPROVAL REPORT" in progress
+    assert "restarting failed work from saved checkpoints" in progress
+    assert "PIPELINE SUMMARY" in progress
+    if failure == "encode":
+        assert "reusing completed output" in progress
+    else:
+        assert "reusing mom audio checkpoint" in progress
+    calls.clear()
+    assert main(args) == 0
+    assert calls == []
+    appended = log_path.read_text(encoding="utf-8")
+    assert appended.startswith(progress)
+    assert "No videos eligible for processing" in appended[len(progress):]
+
+
+def test_cli_restart_without_previous_state_starts_normally(cfg, make_participant):
+    cfg.require_approval = False
+    make_participant(PID)
+    (cfg.followup_root / "config.json").write_text(
+        json.dumps({**asdict(cfg), "followup_root": str(cfg.followup_root)}), encoding="utf-8")
+    assert not cfg.state_dir.exists()
+    assert main([str(cfg.followup_root), "--restart"]) == 0
+    assert state(cfg)["status"] == S.SUCCESS
+    log_path, = cfg.log_file_dir.glob("pipeline_*.log")
+    assert f"{PID}: SUCCESS" in log_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("status", [S.LOW_CONFIDENCE, S.RAW_CONFLICT, S.OUTPUT_CONFLICT])
+def test_restart_retains_review_and_integrity_guards(cfg, make_participant, monkeypatch, status):
+    make_participant(PID)
+
+    def fail_extract(*args):
+        raise media.MediaError("temporary failure")
+
+    monkeypatch.setattr(media, "extract_audio", fail_extract)
+    assert Pipeline(cfg).run().failed == [PID]
+    saved = state(cfg)
+    saved["status"] = status
+    if status == S.RAW_CONFLICT:
+        source = cfg.raw_dir / PID / saved["sources"]["mom"]["name"]
+        source.write_bytes(b"changed RAW")
+    elif status == S.OUTPUT_CONFLICT:
+        (cfg.synced_dir / PID).mkdir(parents=True, exist_ok=True)
+        (cfg.synced_dir / PID / f"{PID}_mom_synced.mp4").write_bytes(b"unrecorded output")
+    StateStore(cfg).save(saved)
+    if status == S.OUTPUT_CONFLICT:
+        # A recorded offset lets the run reach the existing-output guard without extraction.
+        saved["sync"] = {"offset_seconds": 5.0, "offset_source": "manual"}
+        StateStore(cfg).save(saved)
+    result = Pipeline(cfg, restart=True).run()
+    assert result.outcomes[0].status == status
+
+
+@pytest.mark.parametrize("extra", [["--setup", "unused"], ["--reprocess", PID]])
+def test_restart_rejects_destructive_or_setup_combination(extra):
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--restart", *extra])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("tool_failure", [False, True])
+def test_restart_logs_empty_runs_and_tool_failures(tmp_path, monkeypatch, tool_failure):
+    (tmp_path / "00_INBOX").mkdir()
+    (tmp_path / "config.json").write_text(
+        json.dumps({"followup_root": str(tmp_path)}), encoding="utf-8")
+
+    def tools(cfg):
+        if tool_failure:
+            raise media.MediaError("ffmpeg unavailable")
+        return {}
+
+    monkeypatch.setattr(media, "check_tools", tools)
+    assert main([str(tmp_path), "--restart"]) == (3 if tool_failure else 0)
+    log_path, = (tmp_path / "99_LOGS_QC" / "logs").glob("pipeline_*.log")
+    progress = log_path.read_text(encoding="utf-8")
+    assert "Restart requested" in progress
+    assert ("ffmpeg unavailable" if tool_failure else "No videos eligible for processing") in progress
 
 
 @pytest.mark.parametrize("after_rename", [False, True])
