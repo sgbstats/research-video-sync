@@ -122,6 +122,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="run without approval and with stability_minutes=0 (other safety checks remain)")
     ap.add_argument("--participant", action="append", metavar="ID",
                     help="only handle this participant (repeatable)")
+    ap.add_argument("--restart", action="store_true",
+                    help="resume saved checkpoints, retry failed participants even at the retry limit; "
+                         "start normally if no previous state exists")
     ap.add_argument("--reprocess", action="append", metavar="ID",
                     help="recompute this participant from RAW; previous outputs are archived, not deleted")
     ap.add_argument("--manual-offset", type=float, metavar="SECONDS",
@@ -133,6 +136,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     args = ap.parse_args(argv)
     if args.setup is not None and args.directory is not None:
         ap.error("DIRECTORY cannot be combined with --setup; use --setup DIRECTORY")
+    if args.restart and (args.setup is not None or args.reprocess):
+        ap.error("--restart cannot be combined with --setup or --reprocess")
     args.workers = getattr(args, "override_max_parallel_pairs", None)
     args.require_all = getattr(args, "override_require_all", None)
     if args.workers is not None and args.workers < 1:
@@ -187,7 +192,9 @@ def confirm_config_overwrite(config_path: Path) -> bool:
 
 def setup_logging(level: str, log_dir: Path | None) -> None:
     root = logging.getLogger("rg2019")
-    root.handlers.clear()
+    for handler in root.handlers[:]:
+        root.removeHandler(handler)
+        handler.close()
     root.setLevel(level)
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
     if sys.stdout is not None:                       # None under pythonw.exe / some schedulers
@@ -212,10 +219,11 @@ def matching_video_files(cfg: cfgmod.Config) -> list[Path]:
 
 def preflight_inventory(cfg: cfgmod.Config, only: list[str] | None = None,
                         reprocess: list[str] | None = None,
-                        manual_offset: float | None = None) -> tuple[str, bool, Summary]:
+                        manual_offset: float | None = None,
+                        restart: bool = False) -> tuple[str, bool, Summary]:
     """Build a read-only report and return eligibility and dry-run outcomes."""
     preview = Pipeline(cfg, dry_run=True, only=only, reprocess=reprocess,
-                       manual_offset=manual_offset)
+                       manual_offset=manual_offset, restart=restart)
     pipeline_logger = logging.getLogger("rg2019")
     previous_level = pipeline_logger.level
     pipeline_logger.setLevel(logging.ERROR)
@@ -531,12 +539,18 @@ def _main(argv=None) -> int:
     if not cfg.inbox_dir.is_dir():
         log.error("inbox folder does not exist: %s", cfg.inbox_dir)
         return 3
+    if not args.dry_run:
+        setup_logging(args.log_level, cfg.log_file_dir)
+    log.info("pipeline_rg2019 %s | root=%s | dry_run=%s | restart=%s",
+             __version__, cfg.followup_root, args.dry_run, args.restart)
+    if args.restart:
+        log.info("Restart requested: resume saved checkpoints and skip completed participants; "
+                 "participants without state start normally. Manual-review safeguards remain.")
     try:
         versions = media.check_tools(cfg)
     except media.MediaError as exc:
         log.error("%s", exc)
         return 3
-    log.info("pipeline_rg2019 %s | root=%s | dry_run=%s", __version__, cfg.followup_root, args.dry_run)
     for exe, v in versions.items():
         log.info("%s: %s", exe, v)
     if args.dry_run:
@@ -550,7 +564,7 @@ def _main(argv=None) -> int:
             log.info("  (none)")
     else:
         report, has_work, preview = preflight_inventory(cfg, args.participant, args.reprocess,
-                                                       args.manual_offset)
+                                                       args.manual_offset, args.restart)
         for line in report.splitlines():
             log.info("%s", line)
         if cfg.lock_file.exists():
@@ -578,10 +592,9 @@ def _main(argv=None) -> int:
         if cfg.require_approval and not args.yolo and not request_approval():
             log.info("Workflow cancelled; no processing was started.")
             return 1
-        setup_logging(args.log_level, cfg.log_file_dir)
 
     pipe = Pipeline(cfg, dry_run=args.dry_run, only=args.participant, reprocess=args.reprocess,
-                    manual_offset=args.manual_offset)
+                    manual_offset=args.manual_offset, restart=args.restart)
     if args.dry_run:
         summary = pipe.run()
     else:
