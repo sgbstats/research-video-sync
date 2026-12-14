@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import os
 from pathlib import Path
 from typing import Callable
@@ -40,11 +41,13 @@ def publish_noreplace(partial: Path, final: Path) -> None:
 
 
 def workspace(cfg: Config, pid: str) -> Path:
+    if "::" in pid:
+        return cfg.logs_dir / "work" / "_jobs" / hashlib.sha256(pid.encode("utf-8")).hexdigest()
     return cfg.logs_dir / "work" / pid
 
 
 def audio(cfg: Config, st: dict, role: str, source: Path, save: Save) -> np.memmap:
-    pid = st["participant_id"]
+    pid = st.get("job_id", st["participant_id"])
     folder = workspace(cfg, pid)
     folder.mkdir(parents=True, exist_ok=True)
     final = folder / f"{role}.pcm"

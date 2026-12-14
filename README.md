@@ -120,9 +120,13 @@ Use `--pattern-mode prefix` (or `suffix`, `regex`, `auto`) to override a run, to
 **Order matters.** By default, `"require_all": false` allows any two or more configured
 cameras to be present, including when the first configured camera is absent.
 Set `"require_all": true` to skip participants missing any configured camera.
-Every camera that is present must have exactly one unambiguous match in the same folder.
-A file matching multiple camera names, duplicate matches, or recordings split across folders
-requires manual review; no file is chosen automatically.
+By default, recording sets are matched within each folder (`"match_within_folder": true).
+The same participant can have separate task folders; each has independent progress and outputs.
+Set `"match_within_folder": false` to allow matching across folders for the same participant.
+If a camera has multiple candidates, the audio fallback tries every combination against the first
+present camera. It accepts sets only when all candidates have unique one-to-one matches passing
+the configured audio quality checks. Unequal camera counts, competing matches, or a filename
+matching multiple camera names still require manual review; it never picks the first/best guess.
 The first two present cameras are synchronized first. Each subsequent camera is matched against already
 aligned cameras in config order, using the first result that passes the audio quality checks.
 If a present camera cannot be aligned, the whole participant stops before producing videos.
@@ -344,6 +348,7 @@ Daily flow per participant:
 | `participant_id_regex` | `^ID\d{4,8}$` | valid participant folder names (e.g. `ID100392`) |
 | `pattern` | setup uses `mom`, `teen`, `3rd` | ordered camera-name to match string/alias list; see multi-camera setup above |
 | `pattern_mode` | `auto` | camera alias matching: existing substring/glob behavior, literal `prefix`, literal `suffix`, or `regex` search anywhere in the stem |
+| `match_within_folder` | `true` | match each participant's recordings separately in each folder; `false` allows matching across folders; override with `--match-within-folder` / `--no-match-within-folder` |
 | `require_all` | `false` | require every configured camera if true; otherwise any two or more; override with `--require-all` / `--no-require-all` |
 | `mom_pattern`, `child_pattern` | `_mom`, `_child` | legacy two-camera configs only, when `pattern` is absent |
 | `video_extensions` | mp4, avi, mov, mkv | |
@@ -418,6 +423,7 @@ and `--encode-*`. Flags retain the same config validation and safety checks as f
 | `child_pattern` | `--child-pattern TEXT` (legacy configs without `pattern`) |
 | `pattern` | `--pattern JSON` |
 | `pattern_mode` | `--pattern-mode auto` / `prefix` / `suffix` / `regex` |
+| `match_within_folder` | `--match-within-folder` / `--no-match-within-folder` |
 | `require_all` | `--require-all` / `--no-require-all` |
 | `video_description` | `--video-description TEXT` (`null` clears it) |
 | `video_extensions` | `--video-extensions JSON` |
@@ -574,8 +580,10 @@ Start with two, reduce to one if CPU, memory, or storage contention is excessive
 after measuring representative recordings. Encoding remains CPU-based; GPU support is not added here.
 
 **Dry run** does read-only work only: it applies the readiness/stability rules, discovers and `ffprobe`s the videos and
-prints the exact steps that *would* happen. It does not hash, move, extract audio, encode, or write state/CSV/log files.
-(It also cannot know the sync offset before audio analysis, so it reports the encode step generically.)
+prints the exact steps that *would* happen. It does not hash originals, move or encode videos, or write state/CSV/log files.
+For ambiguous sets only, the audio fallback extracts temporary audio outside the project and removes it
+after matching; this also happens during the pre-run approval report. Otherwise, offsets are not
+estimated until processing, so the encode step is reported generically.
 
 > **Dry-run and the prior-observation timer.** When `stability_minutes>0` and
 > `stability_requires_prior_observation=true`, a new participant must first be *seen unchanged by a previous real run*. A dry-run deliberately
@@ -611,9 +619,20 @@ For a participant in INBOX the pipeline waits (`WAITING_FOR_READY` / `WAITING_FO
 
 Pairs may live directly in `00_INBOX` or together in any subfolder. The participant ID is found in each video's
 filename first, then in its containing path; each pair must have exactly one `_mom` and one `_child` video with the
-same ID **in the same directory**. Multiple IDs may share a directory. A missing role, duplicate role, or a pair
-split across folders is flagged for manual review; no first match is silently chosen. Unmatched extra videos are not
-selected for processing.
+same ID **in the same directory** by default. Multiple IDs may share a directory, and the same ID
+may appear in multiple task directories. Each task is an independent job, with separate state,
+audio checkpoints and a CSV row identifying `source_folder`. `--participant ID` and `--reprocess ID`
+apply to all that participant's tasks.
+For safety, `--manual-offset` requires a single recording set, not a participant with multiple tasks.
+The audio fallback can separate duplicate camera candidates only when every present camera has
+the same number of recordings and every candidate has exactly one supported counterpart.
+Unresolved candidates and missing roles stay flagged for review.
+Audio-separated sets sharing an output folder use `<ID>_set-<recording-key>_...` output names
+to avoid collisions. Their assignments are saved and reused on restart.
+Unmatched extra videos are not selected for processing.
+With `"match_within_folder": false`, matching may cross source folders; outputs and readiness
+checks use their common containing folder. Original paths are still preserved in RAW.
+Keep the matching scope unchanged when resuming existing jobs.
 The relative directory structure is preserved in `01_RAW` and `02_SYNCED`. For example, a pair in
 `00_INBOX/batch/` produces outputs in `02_SYNCED/batch/`. Existing ID-only folders retain their legacy behavior,
 including promotion of other original material (notes etc.); flexible layouts move the two selected videos only.

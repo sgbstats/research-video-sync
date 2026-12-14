@@ -155,7 +155,10 @@ def test_ambiguous_optional_camera_and_cross_folder_are_rejected(tmp_path):
     other = cfg.inbox_dir / "other"
     other.mkdir()
     (folder / "ID1234_wide.mp4").rename(other / "ID1234_wide.mp4")
-    assert discover_jobs(cfg, cfg.inbox_dir)["ID1234"].problem == "AMBIGUOUS"
+    jobs = discover_jobs(cfg, cfg.inbox_dir)
+    assert len(jobs) == 2
+    assert {job.problem for job in jobs.values()} == {None, "MISSING"}
+    assert all(len({path.parent for path in job.files}) == 1 for job in jobs.values())
 
 
 @pytest.mark.parametrize("count", [3, 4])
