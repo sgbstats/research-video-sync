@@ -27,6 +27,7 @@ from rg2019.discovery import (
     is_ignored_dir,
     is_junk_file,
     is_transit_file,
+    job_participant,
     valid_participant_id,
     video_id,
 )
@@ -236,7 +237,7 @@ def preflight_inventory(cfg: cfgmod.Config, only: list[str] | None = None,
     jobs_by_pid = {}
     selected = set(only or [])
     unmatched_videos: dict[Path, str] = {}
-    for root in (cfg.inbox_dir, cfg.raw_dir):
+    for root, jobs in preview.discoveries().items():
         if not root.is_dir():
             continue
         for path in sorted(root.rglob("*")):
@@ -258,7 +259,7 @@ def preflight_inventory(cfg: cfgmod.Config, only: list[str] | None = None,
                     f"neither mother pattern {cfg.mom_pattern!r} nor child pattern {cfg.child_pattern!r} matches")
             if reasons:
                 unmatched_videos[path] = "; ".join(reasons)
-        for pid, job in discover_jobs(cfg, root).items():
+        for pid, job in jobs.items():
             jobs_by_pid.setdefault(pid, []).append(job)
             videos_by_pid.setdefault(pid, []).extend(job.files + job.both)
         for participant_dir in root.iterdir():
@@ -286,11 +287,11 @@ def preflight_inventory(cfg: cfgmod.Config, only: list[str] | None = None,
     blocked: dict[str, tuple[str, list[Path]]] = {}
 
     for pid, outcome in outcomes.items():
-        if selected and pid not in selected:
+        if selected and job_participant(pid) not in selected:
             continue
         folders = participant_dirs.get(pid, [])
         files = videos_by_pid.get(pid, [])
-        if not valid_participant_id(cfg, pid):
+        if not valid_participant_id(cfg, job_participant(pid)):
             no_match[pid] = (f"participant ID does not match {cfg.participant_id_regex!r}", files)
             continue
         candidate_folder = next((folder for folder in folders if folder.parent == cfg.inbox_dir), None)
@@ -334,12 +335,12 @@ def preflight_inventory(cfg: cfgmod.Config, only: list[str] | None = None,
                             blocked_files)
 
     for pid, folders in participant_dirs.items():
-        if pid in outcomes:
+        if any(job_participant(key) == pid for key in outcomes):
             continue
         videos = videos_by_pid.get(pid, [])
         if videos:
             no_match[pid] = ("participant ID does not match the configured regex", videos)
-    for pid in selected - outcomes.keys():
+    for pid in selected - {job_participant(key) for key in outcomes}:
         no_match[pid] = ("requested participant folder does not exist", [])
 
     lines = ["", "=" * 64, "PRE-RUN APPROVAL REPORT", "=" * 64,
@@ -409,7 +410,7 @@ def record_first_observations(cfg: cfgmod.Config, summary: Summary) -> None:
     if cfg.stability_minutes <= 0 or not cfg.stability_requires_prior_observation:
         return
     observer = Pipeline(cfg)
-    jobs = {root: discover_jobs(cfg, root) for root in (cfg.inbox_dir, cfg.raw_dir)}
+    jobs = observer.discoveries()
     for outcome in summary.outcomes:
         if (outcome.status != S.WAITING_FOR_STABILITY
                 or not outcome.message.startswith("first observation of these files")):
@@ -420,7 +421,7 @@ def record_first_observations(cfg: cfgmod.Config, summary: Summary) -> None:
         if source is None:
             continue
         root, job = source
-        folder = job.files[0].parent
+        folder = observer._job_folder(job)
         files = observer._files_under(folder)
         if not files:
             continue
@@ -611,8 +612,8 @@ def _main(argv=None) -> int:
             return 3
     if args.dry_run:
         videos_by_participant: dict[str, list[Path]] = {}
-        for root in (cfg.inbox_dir, cfg.raw_dir):
-            for pid, job in discover_jobs(cfg, root).items():
+        for jobs in pipe.discoveries().values():
+            for pid, job in jobs.items():
                 videos_by_participant.setdefault(pid, []).extend(job.files + job.both)
         unstable = [outcome for outcome in summary.outcomes if outcome.status == S.WAITING_FOR_STABILITY]
         log.info("Unstable videos (%d participant folder(s)):", len(unstable))

@@ -44,6 +44,8 @@ class Discovery:
     both: list[Path] = field(default_factory=list)   # match BOTH patterns -> ambiguous
     cameras: dict[str, list[Path]] = field(default_factory=dict)
     require_all: bool = False
+    matching_note: str = ""
+    match_within_folder: bool = True
 
     @property
     def roles(self) -> dict[str, list[Path]]:
@@ -64,7 +66,7 @@ class Discovery:
     def problem(self) -> str | None:
         """Require all configured cameras, or any two; all matches remain unambiguous."""
         if (self.both or any(len(paths) > 1 for paths in self.roles.values())
-                or len({path.parent for path in self.files}) > 1):
+                or (self.match_within_folder and len({path.parent for path in self.files}) > 1)):
             return "AMBIGUOUS"
         if (sum(bool(paths) for paths in self.roles.values()) < 2
                 or (self.require_all and any(not paths for paths in self.roles.values()))):
@@ -75,7 +77,8 @@ class Discovery:
         def names(xs):
             return ", ".join(p.name for p in xs) or "none"
         return ("; ".join(f"{role} candidates: [{names(paths)}]" for role, paths in self.roles.items())
-                + (f"; matching both patterns: [{names(self.both)}]" if self.both else ""))
+                + (f"; matching both patterns: [{names(self.both)}]" if self.both else "")
+                + (f"; {self.matching_note}" if self.matching_note else ""))
 
 
 def find_sources(cfg: Config, folder: Path) -> Discovery:
@@ -92,10 +95,11 @@ def find_sources(cfg: Config, folder: Path) -> Discovery:
 
 def _discovery(cfg: Config) -> Discovery:
     if cfg.pattern is None:
-        return Discovery(require_all=cfg.require_all)
+        return Discovery(require_all=cfg.require_all, match_within_folder=cfg.match_within_folder)
     cameras = {role: [] for role in cfg.camera_patterns}
     first, second = list(cameras.values())[:2]
-    return Discovery(mom=first, child=second, cameras=cameras, require_all=cfg.require_all)
+    return Discovery(mom=first, child=second, cameras=cameras, require_all=cfg.require_all,
+                     match_within_folder=cfg.match_within_folder)
 
 
 def video_id(cfg: Config, path: Path, root: Path) -> str | None:
@@ -120,8 +124,15 @@ def video_id(cfg: Config, path: Path, root: Path) -> str | None:
     return None
 
 
-def discover_jobs(cfg: Config, root: Path) -> dict[str, Discovery]:
-    """Group videos by ID without pairing across directories or taking a first match."""
+def job_participant(job_id: str) -> str:
+    return job_id.split("::", 1)[0]
+
+
+def discover_jobs(cfg: Config, root: Path, *, by_folder: bool = False) -> dict[str, Discovery]:
+    """Group by participant AND directory; never pair across task folders.
+
+    Single-folder participants retain their legacy ID unless by_folder is requested.
+    """
     jobs: dict[str, Discovery] = {}
     if not root.is_dir():
         return jobs
@@ -134,6 +145,13 @@ def discover_jobs(cfg: Config, root: Path) -> dict[str, Discovery]:
         pid = video_id(cfg, path, root)
         if pid is None:
             continue
-        job = jobs.setdefault(pid, _discovery(cfg))
+        folder = path.parent.relative_to(root).as_posix() if cfg.match_within_folder else "."
+        key = f"{pid}::{folder}"
+        job = jobs.setdefault(key, _discovery(cfg))
         job.add(cfg, path)
-    return jobs
+    counts: dict[str, int] = {}
+    for key in jobs:
+        pid = job_participant(key)
+        counts[pid] = counts.get(pid, 0) + 1
+    return {(key if by_folder or counts[job_participant(key)] > 1 else job_participant(key)): job
+            for key, job in jobs.items()}

@@ -1,4 +1,5 @@
 """Pairs may share folders or live at the inbox root; paths remain isolated."""
+import csv
 import json
 import os
 import shutil
@@ -9,6 +10,53 @@ from rg2019.discovery import discover_jobs, video_id
 from rg2019.pipeline import Pipeline
 from rg2019.state import StateStore
 from rg2019.statuses import S
+
+
+def test_same_participant_task_folders_are_separate_jobs(cfg):
+    cfg.participant_id_regex = r"^[0-9]{9}[A-Za-z]$"
+    cfg.pattern = {"child": ["_child"], "mother": ["_mum"], "partner": ["_partner"]}
+    cfg.pattern_mode = "suffix"
+    tasks = {f"task{i}" for i in range(1, 6)}
+    for task in sorted(tasks):
+        folder = cfg.inbox_dir / "123456789B" / task
+        folder.mkdir(parents=True)
+        for role in ("mum", "child"):
+            (folder / f"123456789B_{task}_{role}.AVI").touch()
+    jobs = discover_jobs(cfg, cfg.inbox_dir)
+    assert len(jobs) == 5
+    assert all(job.problem is None for job in jobs.values())
+    assert {job.files[0].parent.name for job in jobs.values()} == tasks
+
+
+def test_task_folders_process_and_resume_independently(cfg, video_cache):
+    source = video_cache(0, 5)
+    for task in ("task1", "task2"):
+        folder = cfg.inbox_dir / "ID100392" / task
+        folder.mkdir(parents=True)
+        for role in ("mom", "child"):
+            shutil.copy2(source / f"{role}.mp4", folder / f"ID100392_{task}_{role}.mp4")
+    result = Pipeline(cfg, only=["ID100392"]).run()
+    assert len(result.newly_completed) == 2
+    assert not result.failed and not result.manual_review
+    records = [json.loads(path.read_text()) for path in cfg.state_dir.rglob("*.json")]
+    assert len(records) == 2
+    assert {st["participant_id"] for st in records} == {"ID100392"}
+    assert {st["source_folder"] for st in records} == {
+        "ID100392/task1", "ID100392/task2"}
+    for task in ("task1", "task2"):
+        assert (cfg.synced_dir / "ID100392" / task / "ID100392_mom_synced.mp4").is_file()
+    assert len(Pipeline(cfg).run().skipped_completed) == 2
+    folder = cfg.inbox_dir / "ID100392" / "task3"
+    folder.mkdir(parents=True)
+    for role in ("mom", "child"):
+        shutil.copy2(source / f"{role}.mp4", folder / f"ID100392_task3_{role}.mp4")
+    later = Pipeline(cfg).run()
+    assert len(later.newly_completed) == 1 and len(later.skipped_completed) == 2
+    with cfg.status_csv.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 3
+    assert {row["source_folder"] for row in rows} == {
+        f"ID100392/task{i}" for i in range(1, 4)}
 
 
 def test_two_pairs_in_same_folder(cfg, video_cache):
@@ -54,9 +102,12 @@ def test_cross_folder_pair_is_not_accepted(cfg, video_cache):
         folder = cfg.inbox_dir / role
         folder.mkdir()
         shutil.copy2(source / f"{role}.mp4", folder / f"ID100392_{role}.mp4")
-    assert discover_jobs(cfg, cfg.inbox_dir)["ID100392"].problem == "AMBIGUOUS"
-    assert Pipeline(cfg).run().manual_review == ["ID100392"]
-    assert json.loads(StateStore(cfg).path("ID100392").read_text())["status"] == S.AMBIGUOUS_FILES
+    jobs = discover_jobs(cfg, cfg.inbox_dir)
+    assert len(jobs) == 2
+    assert all(job.problem == "MISSING" for job in jobs.values())
+    assert len(Pipeline(cfg).run().manual_review) == 2
+    assert all(json.loads(StateStore(cfg).path(key).read_text())["status"] == S.MISSING_FILES
+               for key in jobs)
     assert not list(cfg.raw_dir.rglob("*.mp4"))
 
 

@@ -13,6 +13,7 @@ Design rules
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -26,7 +27,8 @@ from typing import Any, Callable
 from . import checkpoints, media, syncest
 from .config import Config
 from .discovery import (Discovery, discover_jobs, find_sources, is_ignored_dir, is_junk_file, is_transit_file,
-                        valid_participant_id)
+                        job_participant, valid_participant_id)
+from .matching import split_by_audio
 from .media import MediaError, MediaInfo
 from .state import StateStore, new_state
 from .statuses import S, STICKY, bucket
@@ -137,6 +139,8 @@ class Pipeline:
         self._integrity: dict[str, str | None] = {}   # per-run cache of RAW integrity results
         self._preparing = False
         self._readiness: dict[tuple[str, Path, bool], tuple[str, str] | None] = {}
+        self._recording_jobs: dict[tuple[str, str], str] = {}
+        self._matching_failures: dict[tuple, str] = {}
 
     # ------------------------------------------------------------------ helpers
     def _iso(self) -> str:
@@ -172,8 +176,9 @@ class Pipeline:
         except OSError as exc:
             msg += f"; could not save failure state: {exc}. Restore storage access and rerun to resume."
             log.error("%s: %s", st["participant_id"], msg)
-        log.warning("%s -> %s: %s", st["participant_id"], status, msg)
-        return Outcome(st["participant_id"], status, msg, kind)
+        key = st.get("job_id", st["participant_id"])
+        log.warning("%s -> %s: %s", key, status, msg)
+        return Outcome(key, status, msg, kind)
 
     @staticmethod
     def _payload(cfg: Config, folder: Path) -> list[Path]:
@@ -199,27 +204,120 @@ class Pipeline:
                 if p.is_file() and p.name != self.cfg.ready_marker_name and not is_junk_file(p.name)]
 
     # ------------------------------------------------------------------ run
+    @staticmethod
+    def _recording_key(key: str, job: Discovery, root: Path) -> str:
+        names = sorted(p.relative_to(root).as_posix() for p in job.files)
+        digest = hashlib.sha256(json.dumps(names).encode("utf-8")).hexdigest()
+        return f"{key}::set-{digest[:16]}"
+
+    @staticmethod
+    def _job_folder(job: Discovery) -> Path:
+        return Path(os.path.commonpath([p.parent for p in job.files]))
+
+    def discoveries(self) -> dict[Path, dict[str, Discovery]]:
+        """Keep task folders and audio-matched recording sets independently resumable."""
+        cfg = self.cfg
+        saved = self.store.all_ids()
+        for key in saved:
+            if key.count("::") != 2:
+                continue
+            st = self._load(key)
+            if st.get("sources"):
+                folder = st.get("source_folder", st["participant_id"]) if cfg.match_within_folder else "."
+                folder_key = f"{st['participant_id']}::{folder}"
+                for source in st.get("sources", {}).values():
+                    name = (Path(st["participant_id"]) / source["name"]
+                            if st.get("source_folder") is None else Path(source["name"]))
+                    self._recording_jobs[(folder_key, name.as_posix())] = key
+        roots = {}
+        for root in (cfg.inbox_dir, cfg.raw_dir):
+            resolved = {}
+            for key, job in discover_jobs(cfg, root, by_folder=True).items():
+                if self.only and job_participant(key) not in self.only:
+                    continue
+                groups: dict[str, Discovery] = {}
+                for role, paths in job.roles.items():
+                    for path in paths:
+                        name = path.relative_to(root).as_posix()
+                        group_key = self._recording_jobs.get((key, name), key)
+                        group = groups.setdefault(group_key, Discovery(
+                            cameras={role: [] for role in cfg.camera_patterns}, require_all=cfg.require_all,
+                            match_within_folder=cfg.match_within_folder))
+                        group.roles[role].append(path)
+                if job.both:
+                    groups.setdefault(key, Discovery(
+                        cameras={role: [] for role in cfg.camera_patterns}, require_all=cfg.require_all,
+                        match_within_folder=cfg.match_within_folder)).both = job.both
+                for group_key, group in groups.items():
+                    if group_key != key or group.both:
+                        resolved[group_key] = group
+                        continue
+                    if group.problem == "AMBIGUOUS":
+                        signature = (key, tuple((role, p.relative_to(root).as_posix(),
+                                                 p.stat().st_size, p.stat().st_mtime_ns)
+                                                for role, paths in group.roles.items() for p in paths))
+                        reason = self._matching_failures.get(signature)
+                        if reason is None:
+                            matches, reason = split_by_audio(cfg, group)
+                            if matches is not None:
+                                for match in matches:
+                                    match_key = self._recording_key(key, match, root)
+                                    resolved[match_key] = match
+                                    for path in match.files:
+                                        self._recording_jobs[(key, path.relative_to(root).as_posix())] = match_key
+                                continue
+                            self._matching_failures[signature] = reason
+                        group.matching_note = reason
+                    elif any(folder_key == key for folder_key, _ in self._recording_jobs):
+                        group_key = self._recording_key(key, group, root)
+                        for path in group.files:
+                            self._recording_jobs[(key, path.relative_to(root).as_posix())] = group_key
+                    resolved[group_key] = group
+            roots[root] = resolved
+        by_pid: dict[str, set[str]] = {}
+        for jobs in roots.values():
+            for key in jobs:
+                by_pid.setdefault(job_participant(key), set()).add(key)
+        scoped = {job_participant(key) for key in saved if "::" in key}
+        names = {}
+        for pid, keys in by_pid.items():
+            if len(keys) == 1 and pid not in scoped and next(iter(keys)).count("::") == 1:
+                names[next(iter(keys))] = pid
+            elif pid in saved:
+                previous = self._load(pid)
+                if previous.get("sources"):
+                    key = f"{pid}::{previous.get('source_folder', pid)}"
+                    if key in keys:
+                        names[key] = pid
+        return {root: {names.get(key, key): job for key, job in jobs.items()}
+                for root, jobs in roots.items()}
+
     def candidates(self) -> tuple[list[str], list[Outcome]]:
         cfg = self.cfg
         ids: set[str] = set()
         bad: list[Outcome] = []
-        for root in (cfg.inbox_dir, cfg.raw_dir):
+        discovered = self.discoveries()
+        active = {key for jobs in discovered.values() for key in jobs}
+        for root, jobs in discovered.items():
             if not root.is_dir():
                 continue
-            ids.update(discover_jobs(cfg, root))
+            ids.update(jobs)
             for p in sorted(root.iterdir()):
                 if not p.is_dir() or (is_ignored_dir(p.name) and not valid_participant_id(cfg, p.name)):
                     continue
                 if valid_participant_id(cfg, p.name):
-                    ids.add(p.name)
+                    if not any(job_participant(key) == p.name for key in active):
+                        ids.add(p.name)
                 elif not any(o.pid == p.name for o in bad) and not any(
                         video.is_file() and video.suffix.lower() in cfg.video_extensions
                         for video in p.rglob("*")):
                     bad.append(Outcome(p.name, S.INVALID_ID,
                                        f"folder name does not match {cfg.participant_id_regex!r}"))
-        ids.update(i for i in self.store.all_ids() if valid_participant_id(cfg, i))
+        active_pids = {job_participant(key) for key in ids}
+        ids.update(i for i in self.store.all_ids()
+                   if job_participant(i) not in active_pids or i in ids or "::" in i)
         if self.only:
-            ids = {i for i in ids if i in set(self.only)}
+            ids = {i for i in ids if job_participant(i) in self.only}
             bad = [b for b in bad if b.pid in set(self.only)]
         return sorted(ids), bad
 
@@ -251,7 +349,7 @@ class Pipeline:
     def _observe_inbox(self, ids: list[str]) -> None:
         """Observe all shared folders before any promotion changes their contents."""
         self._readiness.clear()
-        jobs = discover_jobs(self.cfg, self.cfg.inbox_dir)
+        jobs = self.discoveries()[self.cfg.inbox_dir]
         for pid in ids:
             job = jobs.get(pid)
             if not job or job.problem:
@@ -259,7 +357,7 @@ class Pipeline:
             st = self._load(pid)
             if st.get("stage") == "PROMOTING":
                 continue
-            folder = job.files[0].parent
+            folder = self._job_folder(job)
             try:
                 wait = self._check_ready(st, folder, self._files_under(folder))
             except OSError as exc:
@@ -277,6 +375,13 @@ class Pipeline:
         for o in bad:
             log.warning("%s -> INVALID_ID: %s", o.pid, o.message)
             summary.outcomes.append(o)
+        if self.manual_offset is not None and len(ids) > 1:
+            summary.outcomes.extend(Outcome(
+                pid, S.SYNC_FAILED,
+                "--manual-offset requires a single recording set, but the selected participant has "
+                "multiple tasks/recordings; process the reviewed set in a separate data root.")
+                for pid in ids)
+            return summary
         log.info("%d participant folder(s) to consider%s", len(ids), " [DRY RUN]" if self.dry else "")
         if not self.dry:
             self._observe_inbox(ids)
@@ -316,8 +421,8 @@ class Pipeline:
     # ------------------------------------------------------------------ per participant
     def process(self, pid: str) -> Outcome | PreparedPair:
         cfg = self.cfg
-        discovered = {root: discover_jobs(cfg, root) for root in (cfg.inbox_dir, cfg.raw_dir)}
-        legacy = any((root / pid).is_dir() for root in discovered)
+        discovered = self.discoveries()
+        legacy = "::" not in pid and any((root / pid).is_dir() for root in discovered)
         for root, jobs in discovered.items():
             if any(path.parent != root / pid for job in (jobs.get(pid),) if job
                    for path in job.files + job.both):
@@ -373,8 +478,9 @@ class Pipeline:
                               "Camera configuration changed during promotion; restore the recorded "
                               "camera names/order and rerun before reconfiguring.")
         st["last_checked_at"] = self._iso()
-        incoming = discover_jobs(cfg, cfg.inbox_dir).get(pid)
-        existing = discover_jobs(cfg, cfg.raw_dir).get(pid)
+        discovered = self.discoveries()
+        incoming = discovered[cfg.inbox_dir].get(pid)
+        existing = discovered[cfg.raw_dir].get(pid)
         if incoming and incoming.problem and st.get("stage") != "PROMOTING":
             status = S.MISSING_FILES if incoming.problem == "MISSING" else S.AMBIGUOUS_FILES
             return self._fail(st, status, incoming.describe())
@@ -388,7 +494,7 @@ class Pipeline:
             relative_dir = Path(st["source_folder"])
         elif pair:
             source_root = cfg.inbox_dir if pair is incoming else cfg.raw_dir
-            relative_dir = pair.files[0].parent.relative_to(source_root)
+            relative_dir = self._job_folder(pair).relative_to(source_root)
         else:
             relative_dir = Path(".")
         if not pair and st.get("stage") != "PROMOTING":
@@ -398,16 +504,17 @@ class Pipeline:
             return self._fail(st, S.RAW_CONFLICT, "source folder changed after validation")
         st["source_folder"] = relative_dir.as_posix()
         out = cfg.synced_dir / relative_dir
-        if pid in self.reprocess or st.get("reprocess_pending"):
+        if job_participant(pid) in self.reprocess or st.get("reprocess_pending"):
             if self.dry:
                 return Outcome(pid, WOULD_PROCESS, "", "dry", ["archive existing outputs and re-sync from RAW"])
             self._prepare_reprocess(st, out)
         if incoming and st.get("stage") != "PROMOTING":
-            files = self._files_under(pair.files[0].parent)
-            wait = self._check_ready(st, pair.files[0].parent, files)
+            folder = self._job_folder(pair)
+            files = self._files_under(folder)
+            wait = self._check_ready(st, folder, files)
             if wait:
                 return self._fail(st, wait[0], wait[1])
-            fail, found = self._discover_and_probe(st, pair.files[0].parent, discovery=pair)
+            fail, found = self._discover_and_probe(st, folder, discovery=pair)
             if fail:
                 return fail
             if self.dry:
@@ -444,11 +551,12 @@ class Pipeline:
             if folder != cfg.inbox_dir and not any(p.name != cfg.ready_marker_name for p in folder.iterdir()):
                 self._tidy_inbox(folder)
         elif not st.get("sources"):
-            files = self._files_under(pair.files[0].parent)
-            wait = self._check_ready(st, pair.files[0].parent, files, marker=False)
+            folder = self._job_folder(pair)
+            files = self._files_under(folder)
+            wait = self._check_ready(st, folder, files, marker=False)
             if wait:
                 return self._fail(st, wait[0], wait[1])
-            fail, found = self._discover_and_probe(st, pair.files[0].parent, discovery=pair)
+            fail, found = self._discover_and_probe(st, folder, discovery=pair)
             if fail:
                 return fail
             if self.dry:
@@ -485,7 +593,7 @@ class Pipeline:
           3. ALWAYS ON while stability_recheck_seconds > 0 (even if stability_minutes == 0): re-stat
              every file after a short pause to catch a file that is still growing.
         stability_minutes = 0 therefore disables only layer 2."""
-        key = (st["participant_id"], folder, marker)
+        key = (st.get("job_id", st["participant_id"]), folder, marker)
         if key in self._readiness:
             return self._readiness[key]
         cfg = self.cfg
@@ -644,7 +752,7 @@ class Pipeline:
         Unchanged files are never re-hashed.  The result is cached per participant for the current
         run so the same mismatch is not hashed twice.  Limit: an edit that preserves BOTH size and mtime
         is not detectable without hashing every run."""
-        pid = st["participant_id"]
+        pid = st.get("job_id", st["participant_id"])
         if pid in self._integrity:
             return self._integrity[pid]
         result = self._check_sources(st, raw)
@@ -684,7 +792,7 @@ class Pipeline:
             rec = files.get(key)
             f = out / rec["name"] if rec else None
             suffix = "side_by_side" if key == "side_by_side" else f"{key}_synced"
-            if (not rec or rec["name"] != self._output_name(st["participant_id"], suffix)
+            if (not rec or rec["name"] != self._output_name(st.get("job_id", st["participant_id"]), suffix)
                     or not checkpoints.matches_output(f, rec)):
                 return False
         return True
@@ -693,7 +801,8 @@ class Pipeline:
         cfg = self.cfg
         if st.get("sources") and cfg.pattern is not None:
             folder = (raw / next(iter(st["sources"].values()))["name"]).parent
-            discovered = discover_jobs(cfg, raw).get(pid) or find_sources(cfg, folder)
+            discovered = (self.discoveries()[cfg.raw_dir].get(pid) if raw == cfg.raw_dir
+                          else discover_jobs(cfg, raw).get(pid)) or find_sources(cfg, folder)
             if cfg.require_all and discovered.problem == "MISSING":
                 return self._fail(st, S.MISSING_FILES,
                                   "Not all configured cameras are present. " + discovered.describe())
@@ -705,7 +814,7 @@ class Pipeline:
                        or any((raw / st["sources"][role]["name"]) != paths[0]
                               for role, paths in discovered.roles.items() if paths and role in recorded)
                        or discovered.problem is not None)
-            if (pid in self.reprocess or st.get("rediscover_cameras")) and not self.dry:
+            if (job_participant(pid) in self.reprocess or st.get("rediscover_cameras")) and not self.dry:
                 # Reprocessing explicitly authorizes rediscovery, but not changed RAW content.
                 for role, record in st["sources"].items():
                     source = raw / record["name"]
@@ -740,12 +849,12 @@ class Pipeline:
                 log.info("%s: already complete - skipped", pid)
                 return Outcome(pid, S.SUCCESS, "", "skipped")
         st["stage"] = "RAW" if st.get("stage") in (None, "NEW", "PROMOTING") else st["stage"]
-        if st.get("status") in STICKY and pid not in self.reprocess and self.manual_offset is None:
+        if st.get("status") in STICKY and job_participant(pid) not in self.reprocess and self.manual_offset is None:
             self._save(st)
             return Outcome(pid, st["status"], st.get("message", "") + "  [needs manual review; use --reprocess "
                            "after checking, or --manual-offset]")
         if (st.get("status") in (S.SYNC_FAILED, S.ENCODE_FAILED) and st.get("attempts", 0) >= cfg.max_attempts
-                and pid not in self.reprocess and not self.restart):
+                and job_participant(pid) not in self.reprocess and not self.restart):
             self._save(st)
             return Outcome(pid, st["status"], f"{st.get('message', '')}  [retry limit {cfg.max_attempts} reached; "
                                               "use --restart to resume checkpoints, or "
@@ -922,7 +1031,13 @@ class Pipeline:
         return self._encode_all(pid, st, src, out, offsets[roles[1]], trims, duration)
 
     # ------------------------------------------------------------------ encoding
+    @staticmethod
+    def _output_prefix(pid: str) -> str:
+        parts = pid.split("::")
+        return parts[0] + (f"_{parts[2]}" if len(parts) == 3 else "")
+
     def _output_name(self, pid: str, suffix: str) -> str:
+        pid = self._output_prefix(pid)
         description = f"_{self.cfg.video_description}" if self.cfg.video_description else ""
         return f"{pid}{description}_{suffix}.mp4"
 
@@ -936,7 +1051,8 @@ class Pipeline:
         conflict = checkpoints.recover_outputs(st, out, self._save)
         if conflict:
             return self._fail(st, S.OUTPUT_CONFLICT, conflict)
-        for stale in out.glob(f"{pid}_*.mp4.partial"):
+        prefix = self._output_prefix(pid)
+        for stale in out.glob(f"{prefix}_*.mp4.partial"):
             log.info("%s: removing stale %s", pid, stale.name)
             stale.unlink(missing_ok=True)
         files = st.setdefault("outputs", {}).setdefault("files", {})
@@ -1027,13 +1143,14 @@ class Pipeline:
     def _prepare_reprocess(self, st: dict, out: Path) -> None:
         """Archive (never delete) previous outputs and clear the sync result so the participant is
         recomputed from RAW.  Recorded source hashes are kept."""
-        pid = st["participant_id"]
+        pid = st.get("job_id", st["participant_id"])
+        prefix = self._output_prefix(pid)
         log.info("%s: --reprocess requested", pid)
         if not st.get("reprocess_pending"):
             st["reprocess_pending"] = {
                 "archive": f"_superseded_{self.now().strftime('%Y%m%d_%H%M%S')}_{time.time_ns()}",
                 "files": [f.name for f in sorted(out.iterdir())
-                          if f.is_file() and f.name.startswith(f"{pid}_")] if out.is_dir() else []}
+                          if f.is_file() and f.name.startswith(f"{prefix}_")] if out.is_dir() else []}
             self._save(st)
         pending = st["reprocess_pending"]
         arch = out / pending["archive"]

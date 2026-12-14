@@ -5,6 +5,7 @@ State lives ONLY under 99_LOGS_QC (never in 01_RAW).  All writes are atomic
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import logging
 import os
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
-from .discovery import valid_participant_id
+from .discovery import job_participant, valid_participant_id
 from .processes import process_identity
 
 SCHEMA = 1
@@ -55,7 +56,8 @@ def atomic_write_text(path: Path, text: str) -> None:
 
 
 def new_state(pid: str, now: str) -> dict[str, Any]:
-    return {"schema": SCHEMA, "participant_id": pid, "status": None, "message": "", "stage": "NEW",
+    return {**({"job_id": pid} if "::" in pid else {}),
+            "schema": SCHEMA, "participant_id": job_participant(pid), "status": None, "message": "", "stage": "NEW",
             "first_seen_at": now, "last_checked_at": now, "raw_promoted_at": None,
             "sync_completed_at": None, "attempts": 0, "sources": {}, "promotion": {}, "sync": {},
             "outputs": {"files": {}}, "stability": {}, "history": []}
@@ -68,6 +70,8 @@ class StateStore:
         self.csv = cfg.status_csv
 
     def path(self, pid: str) -> Path:
+        if "::" in pid:
+            return self.dir / "_jobs" / f"{hashlib.sha256(pid.encode('utf-8')).hexdigest()}.json"
         return self.dir / f"{pid}.json"
 
     def _require_root(self) -> None:
@@ -82,7 +86,8 @@ class StateStore:
             return new_state(pid, now)
         try:
             st = json.loads(p.read_text(encoding="utf-8"))
-            if st.get("participant_id") != pid:
+            if (st.get("job_id", st.get("participant_id")) != pid
+                    or st.get("participant_id") != job_participant(pid)):
                 raise ValueError("participant_id mismatch")
             return st
         except ValueError as exc:
@@ -95,39 +100,55 @@ class StateStore:
     def save(self, st: dict[str, Any]) -> None:
         self._require_root()
         st["history"] = st.get("history", [])[-HISTORY_LIMIT:]
-        atomic_write_text(self.path(st["participant_id"]),
+        atomic_write_text(self.path(st.get("job_id", st["participant_id"])),
                           json.dumps(st, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
 
     def all_ids(self) -> list[str]:
-        """Participant ids that have a state file; file names that are not valid participant ids
-        (e.g. a stray notes.json) are ignored."""
+        """Return legacy participant IDs and validated folder/recording job IDs."""
         if not self.dir.exists():
             return []
-        return sorted(p.stem for p in self.dir.glob("*.json") if valid_participant_id(self.cfg, p.stem))
+        ids = [p.stem for p in self.dir.glob("*.json") if valid_participant_id(self.cfg, p.stem)]
+        for path in (self.dir / "_jobs").glob("*.json"):
+            try:
+                st = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            key = st.get("job_id") if isinstance(st, dict) else None
+            if (isinstance(key, str) and "::" in key and self.path(key) == path
+                    and self._is_pipeline_state(key, st)):
+                ids.append(key)
+        return sorted(ids)
 
     def _is_pipeline_state(self, pid: str, st: object) -> bool:
         """A file only counts as a state record if it is a JSON object written by this pipeline
         (schema marker), names the participant, and that participant id equals the file name."""
         return (isinstance(st, dict) and st.get("schema") == SCHEMA
-                and st.get("participant_id") == pid and valid_participant_id(self.cfg, pid))
+                and st.get("job_id", st.get("participant_id")) == pid
+                and st.get("participant_id") == job_participant(pid)
+                and valid_participant_id(self.cfg, job_participant(pid)))
 
     def rewrite_csv(self) -> None:
-        """Regenerate the human-readable master CSV from the state files (one row per participant,
-        so running the pipeline many times can never create duplicate rows)."""
+        """Regenerate the master CSV with one row per independently tracked recording set."""
         self._require_root()
         rows = []
         columns = CSV_COLUMNS + (["camera_sources", "camera_offsets"] if self.cfg.pattern is not None else [])
-        for pid in self.all_ids():
+        ids = self.all_ids()
+        if any("::" in pid for pid in ids):
+            columns += ["source_folder"]
+        scoped_participants = {job_participant(pid) for pid in ids if "::" in pid}
+        for pid in ids:
             try:
                 st = json.loads(self.path(pid).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             if not self._is_pipeline_state(pid, st):
                 continue
+            if pid in scoped_participants and not st.get("sources"):
+                continue
             src, sync = st.get("sources", {}), st.get("sync", {})
             mom, child = src.get("mom", {}), src.get("child", {})
             row = {
-                "participant_id": pid, "status": st.get("status"),
+                "participant_id": st["participant_id"], "status": st.get("status"),
                 "mom_source": mom.get("name", ""), "child_source": child.get("name", ""),
                 "mom_sha256": mom.get("sha256", ""), "child_sha256": child.get("sha256", ""),
                 "mom_duration": _fmt(mom.get("media", {}).get("duration")),
@@ -138,6 +159,8 @@ class StateStore:
                 "sync_completed_at": st.get("sync_completed_at") or "",
                 "last_checked_at": st.get("last_checked_at") or "",
                 "error_message": st.get("message") if st.get("status") != "SUCCESS" else ""}
+            if "source_folder" in columns:
+                row["source_folder"] = st.get("source_folder", st["participant_id"])
             if self.cfg.pattern is not None:
                 row["camera_sources"] = json.dumps({role: source.get("name") for role, source in src.items()})
                 row["camera_offsets"] = json.dumps(sync.get("offsets", {}))

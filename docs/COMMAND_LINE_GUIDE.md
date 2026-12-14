@@ -97,6 +97,7 @@ The keys below are the complete set accepted by the current Python pipeline. Def
 | `logs_qc` | `99_LOGS_QC` | State files, CSV, logs and the run lock. |
 | `participant_id_regex` | `^ID\\d{4,8}$` | Full-match pattern for IDs. In JSON, escape `\` as `\\`; for example, use `"^#\\d{4,8}$"` for IDs such as `#0000`. |
 | `pattern` | `mom`, `teen`, `3rd` in new setups | Ordered camera names mapped to a match string or alias list. Names also determine output suffixes and grid positions. Plain strings are case-insensitive substrings; wildcard strings match the whole filename stem. |
+| `match_within_folder` | `true` | Match each participant/task folder independently. Set to `false` to allow matching across folders. Override with `--match-within-folder` or `--no-match-within-folder`; `--setup` saves the choice. |
 | `require_all` | `false` | If true, skip sets missing any configured camera; otherwise sync any two or more present cameras in config order. Override per run with `--require-all` or `--no-require-all`; with `--setup`, the override is saved. |
 | `mom_pattern`, `child_pattern` | `_mom`, `_child` | Legacy two-camera settings, used only when `pattern` is absent. Legacy outputs retain `mom` / `child` suffixes. |
 | `video_description` | `null` | Optional filename label inserted after the ID for both synchronized videos and optional side-by-side output. A non-null label may contain letters, digits, single spaces, `_` or `-` between alphanumeric segments (maximum 80 characters); spaces become underscores. Changing it for completed pairs requires `--reprocess`. |
@@ -178,6 +179,16 @@ research-video-sync --config config.json
 The default `stability_minutes=0` disables the minimum-age and prior-observation checks. Transfer-in-progress files and the short growth re-check still block processing if files are arriving or changing. Set `stability_minutes` above `0` if you also want a minimum file age and the prior-observation interval.
 
 The pipeline accepts camera sets directly in `00_INBOX` or in nested folders. Each participant ID needs any two or more configured cameras by default, or all configured cameras when `require_all` is true. All present cameras must match unambiguously in the same folder. Missing-camera sets are reported as `MISSING_FILES` and not processed. The ID comes from the filenames or, if absent there, the folder path. Multiple IDs may share a folder. Source folders are preserved in `01_RAW` and `02_SYNCED`; status and logs are recorded under `99_LOGS_QC`. **Do not edit files in `01_RAW`.**
+
+The same participant may have several task folders; progress and outputs are tracked separately.
+Folder-only matching is the default (`"match_within_folder": true`); set it to `false` to allow
+matching across folders. For duplicate camera candidates, an audio fallback tries every
+combination against the first present camera and accepts only unique one-to-one matches that
+pass the configured quality checks. Unresolved or unequal candidate sets still require review.
+Matching uses temporary audio outside the project, including during dry runs and approval reports,
+and removes it afterwards. Audio-separated sets use distinct `_set-<recording-key>` output names.
+Participant filters and reprocessing apply to all tasks for the selected ID. Keep the matching
+scope unchanged when resuming saved work.
 
 Cameras synchronize in config order, then all outputs use the shared overlap. See the
 [README multi-camera setup](../README.md#configuring-two-three-or-more-cameras) for aliases,
