@@ -51,17 +51,23 @@ After a failed or interrupted run, resume with:
 research-video-sync "D:\RG2019_CAMERAS\FOLLOWUP_2026" --restart
 ```
 
-`--restart` reuses valid saved audio, offsets and completed videos, skips completed participants,
-and resets the retry counter for sync/encode failures, including those at the retry limit.
-With no previous state, it runs normally. An interrupted video encode restarts that video,
-not the whole participant. Approval, source/output integrity checks and locking still apply;
-participants requiring manual review remain blocked. Do not combine it with `--reprocess`
-(which archives outputs and recomputes) or `--setup`. Normal runs still resume automatically
-within the configured retry limit. Add `--dry-run` to preview a restart without writing anything.
+`--restart` selects the most recent saved, non-cancelled workflow and reuses valid saved audio,
+offsets and completed videos, skipping completed participants and resetting sync/encode retries.
+Use `--restart RUN_ID` to select a specific workflow; this can rerun a previously cancelled
+workflow using its saved config and options. Cancelled workflows are skipped by the default
+selection. A cancelled run has no processing checkpoints, so it starts that saved workflow anew;
+interrupted runs resume from the current participant checkpoints. If no run records exist,
+bare `--restart` retains the legacy behavior of resuming current checkpoints. Approval,
+source/output integrity checks and locking still apply; participants requiring manual review
+remain blocked. Do not combine it with `--reprocess` or `--setup`. Add `--dry-run` to preview
+without writing logs or state.
 
-Progress is appended to `99_LOGS_QC\logs\pipeline_YYYY-MM-DD.log`, including run/restart startup,
-the pre-run report, output encoding/reuse, errors and the final summary. Real runs with no
-eligible work or declined approval are also logged; dry runs never write logs or state.
+Progress is appended to `99_LOGS_QC\logs\pipeline_YYYY-MM-DD.log`. Each real workflow also gets
+a run ID, a matching `99_LOGS_QC\logs\runs\<RUN_ID>.log`, and a JSON record containing its
+effective config and command options. The run ID is printed at startup and can be used with
+`--restart RUN_ID`. Cancelled workflows remain explicitly selectable, while automatic selection
+skips them. Real runs with no eligible work or declined approval are logged; dry runs never
+write logs or state.
 The current participant statuses are in `99_LOGS_QC\pipeline_status.csv`.
 
 ## Configuring two, three, or more cameras
@@ -358,7 +364,7 @@ Daily flow per participant:
 | `stability_requires_prior_observation` | `true` | files must also have been seen unchanged by a *previous run* (see below) |
 | `create_side_by_side` | **`true`** | also create `IDxxxx_side_by_side.mp4`: all configured/present cameras in a two-column grid; legacy configs retain the original two-panel layout |
 | `video_description` | `null` | optional filename-safe label; `"pilot visit"` produces `IDxxxx_pilot_visit_mom_synced.mp4` (and labels child and side-by-side outputs) |
-| `require_approval` | `true` | require typing `yes` after the pre-run report on real runs |
+| `require_approval` | `true` | require `yes`/`y` to start or `no`/`n` to cancel after the pre-run report; invalid responses are retried |
 | `max_attempts` | `3` | automatic retries for `SYNC_FAILED`/`ENCODE_FAILED` |
 | `max_parallel_pairs` | `2` | maximum simultaneous participant pairs; positive integer; `1` runs sequentially |
 | `sync.*` | see file | sample rate (8000 Hz), `max_lag_seconds` (120), window length (60 s), thresholds; `min_agreeing_windows` must not exceed `fine_windows` |
@@ -389,7 +395,7 @@ These options apply to `research-video-sync`, `python -m rg2019`, and the compat
 | `--setup FOLLOWUP_ROOT` | Create the target config and folder layout. Generated camera settings use `pattern` alias lists. Prompts before replacing an existing target config. |
 | `--dry-run` | Preview readiness, source matching and planned processing. Does not move, encode, or write config/state/log files. |
 | `--participant ID` | Process only this participant; repeat the flag to select multiple IDs. Quote IDs containing special characters, such as `--participant "#2181"`. |
-| `--restart` | Resume valid checkpoints and reset sync/encode failure retry counters; skip completed participants and start normally without prior state. Cannot be combined with `--setup` or `--reprocess`. |
+| `--restart [RUN_ID]` | Select the latest non-cancelled saved workflow, or select `RUN_ID`. Replays saved config/options; interrupted runs resume checkpoints, while cancelled runs start again. With no saved run records, resumes current checkpoints. Cannot be combined with `--setup` or `--reprocess`. |
 | `--reprocess ID` | Archive previous outputs and recompute this participant from RAW. Repeat for multiple IDs. This is not a resume flag: normal reruns reuse checkpoints. |
 | `--manual-offset SECONDS` | Use a reviewed offset with exactly one `--participant` and exactly two present cameras. Positive values trim the first present camera; negative values trim the second. Changing an offset after outputs exist requires `--reprocess`. |
 | `--require-all` | Override the config to require a match for every configured camera; incomplete sets are not processed. With `--setup`, save `require_all: true`. |

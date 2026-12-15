@@ -32,6 +32,7 @@ from rg2019.discovery import (
     video_id,
 )
 from rg2019.pipeline import Pipeline, Summary
+from rg2019.run_history import RUN_ID_PATTERN, RunHistory, RunHistoryError
 from rg2019.state import RunLock, StateStore
 from rg2019.statuses import S
 
@@ -123,9 +124,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="run without approval and with stability_minutes=0 (other safety checks remain)")
     ap.add_argument("--participant", action="append", metavar="ID",
                     help="only handle this participant (repeatable)")
-    ap.add_argument("--restart", action="store_true",
+    ap.add_argument("--restart", nargs="?", const="", default=None, metavar="RUN_ID",
                     help="resume saved checkpoints, retry failed participants even at the retry limit; "
-                         "start normally if no previous state exists")
+                         "select the latest non-cancelled run by default, or select RUN_ID")
     ap.add_argument("--reprocess", action="append", metavar="ID",
                     help="recompute this participant from RAW; previous outputs are archived, not deleted")
     ap.add_argument("--manual-offset", type=float, metavar="SECONDS",
@@ -137,6 +138,17 @@ def parse_args(argv=None) -> argparse.Namespace:
     args = ap.parse_args(argv)
     if args.setup is not None and args.directory is not None:
         ap.error("DIRECTORY cannot be combined with --setup; use --setup DIRECTORY")
+    restart_requested = args.restart is not None
+    restart_run_id = args.restart or None
+    if restart_run_id and not RUN_ID_PATTERN.fullmatch(restart_run_id):
+        if args.directory is None:
+            args.directory = Path(restart_run_id)
+            restart_run_id = None
+        else:
+            ap.error("--restart accepts a 32-character run ID")
+    args.restart_requested = restart_requested
+    args.restart_run_id = restart_run_id
+    args.restart = restart_requested
     if args.restart and (args.setup is not None or args.reprocess):
         ap.error("--restart cannot be combined with --setup or --reprocess")
     args.workers = getattr(args, "override_max_parallel_pairs", None)
@@ -191,7 +203,7 @@ def confirm_config_overwrite(config_path: Path) -> bool:
     return response.strip().lower() == "yes"
 
 
-def setup_logging(level: str, log_dir: Path | None) -> None:
+def setup_logging(level: str, log_dir: Path | None, run_id: str | None = None) -> None:
     root = logging.getLogger("rg2019")
     for handler in root.handlers[:]:
         root.removeHandler(handler)
@@ -207,6 +219,66 @@ def setup_logging(level: str, log_dir: Path | None) -> None:
         fh = logging.FileHandler(log_dir / f"pipeline_{datetime.now():%Y-%m-%d}.log", encoding="utf-8")
         fh.setFormatter(fmt)
         root.addHandler(fh)
+        if run_id is not None:
+            run_dir = log_dir / "runs"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            run_fh = logging.FileHandler(run_dir / f"{run_id}.log", encoding="utf-8")
+            run_fh.setFormatter(fmt)
+            root.addHandler(run_fh)
+
+
+def run_record_config(cfg: cfgmod.Config) -> dict:
+    config = asdict(cfg)
+    config["followup_root"] = str(cfg.followup_root)
+    return config
+
+
+def run_record_options(args: argparse.Namespace) -> dict:
+    return {
+        "participant": args.participant,
+        "manual_offset": args.manual_offset,
+        "reprocess": args.reprocess,
+        "yolo": args.yolo,
+        "log_level": args.log_level,
+        "restart": args.restart,
+    }
+
+
+def restore_run_record(cfg: cfgmod.Config, args: argparse.Namespace,
+                       record: dict) -> cfgmod.Config:
+    try:
+        restored = cfgmod.from_dict(record["config"])
+    except cfgmod.ConfigError as exc:
+        raise RunHistoryError(f"Saved workflow config is invalid: {exc}") from exc
+    if restored.followup_root.resolve() != cfg.followup_root.resolve():
+        raise RunHistoryError("Saved workflow belongs to a different follow-up directory.")
+
+    options = record["options"]
+    participant = options.get("participant")
+    reprocess = options.get("reprocess")
+    manual_offset = options.get("manual_offset")
+    log_level = options.get("log_level")
+    if (participant is not None and
+            (not isinstance(participant, list) or not all(isinstance(item, str) for item in participant))):
+        raise RunHistoryError("Saved workflow participant selection is invalid.")
+    if (reprocess is not None and
+            (not isinstance(reprocess, list) or not all(isinstance(item, str) for item in reprocess))):
+        raise RunHistoryError("Saved workflow reprocess selection is invalid.")
+    if manual_offset is not None and type(manual_offset) not in (int, float):
+        raise RunHistoryError("Saved workflow manual offset is invalid.")
+    if (type(options.get("yolo")) is not bool or type(options.get("restart")) is not bool
+            or not isinstance(log_level, str) or log_level not in {"INFO", "DEBUG"}):
+        raise RunHistoryError("Saved workflow command options are invalid.")
+
+    args.participant = participant
+    args.manual_offset = manual_offset
+    args.reprocess = reprocess
+    args.yolo = options["yolo"]
+    args.log_level = log_level
+    args.restart = options["restart"] or (
+        record["status"] != "cancelled" and not reprocess
+    )
+    return restored
 
 
 def matching_video_files(cfg: cfgmod.Config) -> list[Path]:
@@ -436,13 +508,20 @@ def record_first_observations(cfg: cfgmod.Config, summary: Summary) -> None:
             log.info("%s: recorded first stability observation for a later run", outcome.pid)
 
 
-def request_approval() -> bool:
-    """Require an explicit interactive confirmation before a real run."""
-    try:
-        response = input("Approve and start the workflow? Type 'yes' to continue: ")
-    except (EOFError, OSError):
-        return False
-    return response.strip().lower() == "yes"
+def request_approval() -> bool | None:
+    """Require an explicit yes/no response before a real run."""
+    while True:
+        try:
+            response = input("Approve workflow? Enter yes/y to start or no/n to cancel: ")
+        except (EOFError, OSError) as exc:
+            log.error("Cannot read workflow approval; workflow was not started: %s", exc)
+            return None
+        answer = response.strip().lower()
+        if answer in {"yes", "y"}:
+            return True
+        if answer in {"no", "n"}:
+            return False
+        log.error("Invalid response. Enter yes/y to start or no/n to cancel.")
 
 
 def main(argv=None) -> int:
@@ -527,6 +606,19 @@ def _main(argv=None) -> int:
     except cfgmod.ConfigError as exc:
         print(f"CONFIG ERROR: {exc}", file=sys.stderr)
         return 3
+    run_history = RunHistory(cfg.log_file_dir)
+    restarted_from = None
+    if args.restart_requested:
+        try:
+            previous_run = run_history.select(args.restart_run_id)
+            if previous_run is not None:
+                cfg = restore_run_record(cfg, args, previous_run)
+                restarted_from = previous_run["run_id"]
+            elif args.restart_run_id is not None:
+                raise RunHistoryError(f"No saved workflow run matches ID {args.restart_run_id}.")
+        except (RunHistoryError, cfgmod.ConfigError) as exc:
+            print(f"RESTART ERROR: {exc}", file=sys.stderr)
+            return 3
     if args.manual_offset is not None and not (args.participant and len(args.participant) == 1):
         print("CONFIG ERROR: --manual-offset requires exactly one --participant", file=sys.stderr)
         return 3
@@ -540,10 +632,23 @@ def _main(argv=None) -> int:
     if not cfg.inbox_dir.is_dir():
         log.error("inbox folder does not exist: %s", cfg.inbox_dir)
         return 3
+    run_record = None
     if not args.dry_run:
-        setup_logging(args.log_level, cfg.log_file_dir)
-    log.info("pipeline_rg2019 %s | root=%s | dry_run=%s | restart=%s",
-             __version__, cfg.followup_root, args.dry_run, args.restart)
+        run_record = run_history.create(run_record_config(cfg), run_record_options(args),
+                                        restarted_from=restarted_from)
+        setup_logging(args.log_level, cfg.log_file_dir, run_record["run_id"])
+    log.info("pipeline_rg2019 %s | root=%s | dry_run=%s | restart=%s%s",
+             __version__, cfg.followup_root, args.dry_run, args.restart,
+             f" | run_id={run_record['run_id']}" if run_record else "")
+    if run_record:
+        log.info("Restart this workflow with --restart %s", run_record["run_id"])
+        if restarted_from:
+            log.info("Restarting saved workflow %s", restarted_from)
+
+    def finish_run(status: str) -> None:
+        if run_record is not None:
+            run_history.update(run_record, status)
+
     if args.restart:
         log.info("Restart requested: resume saved checkpoints and skip completed participants; "
                  "participants without state start normally. Manual-review safeguards remain.")
@@ -551,6 +656,7 @@ def _main(argv=None) -> int:
         versions = media.check_tools(cfg)
     except media.MediaError as exc:
         log.error("%s", exc)
+        finish_run("failed")
         return 3
     for exe, v in versions.items():
         log.info("%s: %s", exe, v)
@@ -574,6 +680,7 @@ def _main(argv=None) -> int:
                     pass
             except RuntimeError as exc:
                 log.error("%s", exc)
+                finish_run("failed")
                 return 3
         if not has_work:
             needs_observation = cfg.stability_minutes > 0 and cfg.stability_requires_prior_observation
@@ -587,12 +694,21 @@ def _main(argv=None) -> int:
                             StateStore(cfg).rewrite_csv()
                 except RuntimeError as exc:
                     log.error("%s", exc)
+                    finish_run("failed")
                     return 3
             log.info("No videos eligible for processing; no approval needed.")
-            return preview.exit_code()
-        if cfg.require_approval and not args.yolo and not request_approval():
-            log.info("Workflow cancelled; no processing was started.")
-            return 1
+            exit_code = preview.exit_code()
+            finish_run("completed" if exit_code == 0 else "completed_with_issues")
+            return exit_code
+        if cfg.require_approval and not args.yolo:
+            approval = request_approval()
+            if approval is None:
+                finish_run("input_error")
+                return 3
+            if not approval:
+                log.info("Workflow cancelled; no processing was started.")
+                finish_run("cancelled")
+                return 1
 
     pipe = Pipeline(cfg, dry_run=args.dry_run, only=args.participant, reprocess=args.reprocess,
                     manual_offset=args.manual_offset, restart=args.restart)
@@ -606,9 +722,11 @@ def _main(argv=None) -> int:
                 summary = pipe.run()
         except (KeyboardInterrupt, media.MediaCancelled):
             log.warning("Run interrupted; completed checkpoints are retained. Rerun the normal command to resume.")
+            finish_run("interrupted")
             return 130
         except RuntimeError as exc:
             log.error("%s", exc)
+            finish_run("failed")
             return 3
     if args.dry_run:
         videos_by_participant: dict[str, list[Path]] = {}
@@ -628,7 +746,9 @@ def _main(argv=None) -> int:
     text = summary.render()
     for line in text.splitlines():
         log.info("%s", line)
-    return summary.exit_code()
+    exit_code = summary.exit_code()
+    finish_run("completed" if exit_code == 0 else "completed_with_issues")
+    return exit_code
 
 
 if __name__ == "__main__":
