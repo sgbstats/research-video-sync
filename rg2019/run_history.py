@@ -70,7 +70,7 @@ class RunHistory:
         if status is not None:
             record["status"] = status
         record["updated_at"] = datetime.now(timezone.utc).isoformat()
-        text = json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
         atomic_write_text(self.path(record["run_id"]), text)
 
     def _read(self, path: Path) -> dict[str, Any]:

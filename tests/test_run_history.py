@@ -19,6 +19,15 @@ def test_restart_selects_latest_non_cancelled_run(tmp_path):
     assert history.select(cancelled["run_id"])["run_id"] == cancelled["run_id"]
 
 
+def test_restart_preserves_configured_camera_order(tmp_path):
+    history = RunHistory(tmp_path / "logs")
+    cameras = {"mom": ["_mom"], "child": ["_child"], "side": ["_side"]}
+    record = history.create({"pattern": cameras}, {})
+    history.update(record, "completed")
+
+    assert list(history.select(record["run_id"])["config"]["pattern"]) == list(cameras)
+
+
 def test_restart_requires_run_id_when_only_saved_runs_are_cancelled(tmp_path):
     history = RunHistory(tmp_path / "logs")
     cancelled = history.create({}, {})
