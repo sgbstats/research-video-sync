@@ -395,6 +395,82 @@ def test_cli_real_run_cancellation_does_not_start_pipeline(cfg, make_participant
     assert not cfg.state_dir.exists() and not cfg.status_csv.exists() and not cfg.lock_file.exists()
 
 
+def test_cli_real_run_reprompts_for_invalid_approval(project, tmp_path, monkeypatch, capsys):
+    conf = tmp_path / "config.json"
+    conf.write_text(json.dumps({"followup_root": str(project), "stability_minutes": 0,
+                                "stability_recheck_seconds": 0}), encoding="utf-8")
+    run_modes = []
+    responses = iter([";yes", "yes"])
+
+    def track_run(self):
+        run_modes.append(self.dry)
+        return pl.Summary()
+
+    monkeypatch.setattr(Pipeline, "run", track_run)
+    monkeypatch.setattr(cli.media, "check_tools", lambda _: {"ffmpeg": "test", "ffprobe": "test"})
+    monkeypatch.setattr(cli, "preflight_inventory",
+                        lambda *args: ("Will sync: 1 source video(s) across 1 participant(s)", True,
+                                       pl.Summary()))
+    monkeypatch.setattr("builtins.input", lambda _: next(responses))
+
+    assert cli.main(["--config", str(conf)]) == 0
+    assert run_modes == [False]
+    assert "Invalid response" in capsys.readouterr().out
+    log_path, = (project / "99_LOGS_QC" / "logs").glob("pipeline_*.log")
+    assert "Invalid response" in log_path.read_text(encoding="utf-8")
+
+
+def test_cli_can_rerun_explicitly_selected_cancelled_workflow(project, tmp_path, monkeypatch):
+    conf = tmp_path / "config.json"
+    conf.write_text(json.dumps({"followup_root": str(project), "stability_minutes": 0,
+                                "stability_recheck_seconds": 0}), encoding="utf-8")
+    responses = iter(["no", "yes"])
+    run_modes = []
+
+    def track_run(self):
+        run_modes.append(self.dry)
+        return pl.Summary()
+
+    monkeypatch.setattr(Pipeline, "run", track_run)
+    monkeypatch.setattr(cli.media, "check_tools", lambda _: {"ffmpeg": "test", "ffprobe": "test"})
+    monkeypatch.setattr(cli, "preflight_inventory",
+                        lambda *args: ("Will sync: 1 source video(s) across 1 participant(s)", True,
+                                       pl.Summary()))
+    monkeypatch.setattr("builtins.input", lambda _: next(responses))
+
+    assert cli.main(["--config", str(conf)]) == 1
+    run_dir = project / "99_LOGS_QC" / "logs" / "runs"
+    original_path, = run_dir.glob("*.json")
+    original = json.loads(original_path.read_text(encoding="utf-8"))
+    assert original["status"] == "cancelled"
+    assert (run_dir / f"{original['run_id']}.log").is_file()
+
+    assert cli.main(["--config", str(conf), "--restart", original["run_id"]]) == 0
+    restarted_path, = (path for path in run_dir.glob("*.json") if path != original_path)
+    restarted = json.loads(restarted_path.read_text(encoding="utf-8"))
+    assert restarted["restarted_from"] == original["run_id"]
+    assert restarted["status"] == "completed"
+    assert run_modes == [False]
+
+
+@pytest.mark.parametrize(("response", "expected"), [
+    ("yes", True), ("Y", True), ("n", False), ("N", False), ("No", False),
+])
+def test_request_approval_accepts_only_explicit_yes_or_no(monkeypatch, response, expected):
+    monkeypatch.setattr("builtins.input", lambda _: response)
+
+    assert cli.request_approval() is expected
+
+
+def test_request_approval_input_failure_is_not_a_cancellation(monkeypatch):
+    def no_input(_):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_input)
+
+    assert cli.request_approval() is None
+
+
 def test_preflight_report_counts_matches_extras_and_unsupported_suffix(cfg, make_participant):
     folder = make_participant("ID100392")
     (folder / "extra_video.mp4").write_bytes(b"extra")
